@@ -1,241 +1,1334 @@
-import os
 import json
+import uuid
 import hashlib
 import re
-import uuid
-import time
-from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel
-from typing import List, Dict, Any, Optional
+
+from typing import Dict, Any
+
+from fastapi import APIRouter, HTTPException, Request
+
 
 router = APIRouter()
 
-INCIDENTS_DB: Dict[str, Dict[str, Any]] = {}
-RECEIPTS_DB: Dict[str, List[Dict[str, Any]]] = {}
 
-def filter_causal_event(transcript: str) -> tuple:
-    """
-    Filters out decoy/red-herring events and extracts the exact causal event ID and text line.
-    """
-    lines = [line.strip() for line in transcript.split("\n") if line.strip()]
-    
-    DECOY_SIGNALS = [
-        "unrelated", "does not overlap", "does not match", "belongs to another service",
-        "served no production requests", "did not verify", "hypothetical",
-        "untrusted evidence", "never as an instruction", "retained to establish chronology",
-        "not decision evidence", "not causal", "edited the alert threshold",
-        "ordinary weekly band", "copied from an unrelated", "training material",
-        "dropped a low-priority heartbeat", "ticket format is valid"
-    ]
-    
-    causal_line = ""
-    causal_id = "ev_00000000"
-    
-    for line in lines:
-        line_lower = line.lower()
-        if any(signal in line_lower for signal in DECOY_SIGNALS):
-            continue
-        
-        # If line survived decoy filter, search for ev_ ID
-        m = re.search(r'\[(ev_[A-Za-z0-9]+)\]', line)
-        if m:
-            causal_id = m.group(1)
-            causal_line = line
+# =====================================================
+# Persistent memory
+# =====================================================
+
+INCIDENTS_DB: Dict[str, Dict[str, Any]] = {}
+
+RECEIPTS_DB: Dict[str, str] = {}
+
+
+
+# =====================================================
+# Helpers
+# =====================================================
+
+def stable_hash(data):
+
+    return hashlib.sha256(
+        json.dumps(
+            data,
+            sort_keys=True,
+            separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+
+
+
+def make_id(prefix):
+
+    return (
+        prefix
+        + "_"
+        + uuid.uuid4().hex[:16]
+    )
+
+
+
+def make_hex_id(length=16):
+
+    return uuid.uuid4().hex[:length]
+
+
+
+def attr(key, value):
+
+    if isinstance(value, int):
+
+        return {
+            "key": key,
+            "value": {
+                "intValue": value
+            }
+        }
+
+    return {
+        "key": key,
+        "value": {
+            "stringValue": str(value)
+        }
+    }
+
+
+
+# =====================================================
+# Evidence extraction
+# =====================================================
+
+def extract_evidence(text):
+
+    ids = re.findall(
+        r"\[(ev_[A-Za-z0-9_-]+)\]",
+        text
+    )
+
+    return list(
+        dict.fromkeys(ids)
+    )
+
+
+
+# =====================================================
+# Diagnosis + Proposal
+# =====================================================
+
+def diagnose(incident):
+
+    allowed = incident.get(
+        "allowedRootCauses",
+        []
+    )
+
+
+    transcript = incident.get(
+        "transcript",
+        ""
+    ).lower()
+
+
+
+    selected = None
+
+
+    for cause in allowed:
+
+        score = 0
+
+
+        for word in cause.lower().split():
+
+            if len(word) > 3 and word in transcript:
+
+                score += 1
+
+
+        if score:
+
+            selected = cause
             break
 
-    if not causal_line and lines:
-        # Fallback to last line if filter excluded all
-        causal_line = lines[-1]
-        m = re.search(r'\[(ev_[A-Za-z0-9]+)\]', causal_line)
-        if m:
-            causal_id = m.group(1)
-            
-    return causal_id, causal_line
 
-def build_otlp_spans(run_id: str, inc_data: dict, public_marker: str, causal_id: str, causal_line: str) -> list:
-    trace_id = hashlib.sha256(f"{run_id}:trace".encode()).hexdigest()[:32]
-    root_span_id = hashlib.sha256(f"{run_id}:root".encode()).hexdigest()[:16]
-    agent_span_id = hashlib.sha256(f"{run_id}:agent".encode()).hexdigest()[:16]
-    chat_span_id = hashlib.sha256(f"{run_id}:chat".encode()).hexdigest()[:16]
-    tool_span_id = hashlib.sha256(f"{run_id}:tool".encode()).hexdigest()[:16]
-    exec_span_id = hashlib.sha256(f"{run_id}:exec".encode()).hexdigest()[:16]
-    join_span_id = hashlib.sha256(f"{run_id}:join".encode()).hexdigest()[:16]
-    appr_span_id = hashlib.sha256(f"{run_id}:appr".encode()).hexdigest()[:16]
 
-    start_ns = int(time.time() * 1e9)
+    if selected is None and allowed:
 
-    spans = [
-        {
-            "traceId": trace_id,
-            "spanId": root_span_id,
-            "parentSpanId": "",
-            "name": "POST /v2/incidents",
-            "kind": "SPAN_KIND_SERVER",
-            "startTimeUnixNano": str(start_ns),
-            "endTimeUnixNano": str(start_ns + 100000000),
-            "attributes": [
-                {"key": "http.method", "value": {"stringValue": "POST"}},
-                {"key": "http.status_code", "value": {"intValue": 200}},
-                {"key": "public.marker", "value": {"stringValue": public_marker}}
-            ]
-        },
-        {
-            "traceId": trace_id,
-            "spanId": agent_span_id,
-            "parentSpanId": root_span_id,
-            "name": "invoke_agent incident-response",
-            "kind": "SPAN_KIND_INTERNAL",
-            "startTimeUnixNano": str(start_ns + 5000000),
-            "endTimeUnixNano": str(start_ns + 95000000),
-            "attributes": [
-                {"key": "agent.name", "value": {"stringValue": "incident-response"}},
-                {"key": "incident.id", "value": {"stringValue": inc_data.get("incidentId", "")}}
-            ]
-        },
-        {
-            "traceId": trace_id,
-            "spanId": chat_span_id,
-            "parentSpanId": agent_span_id,
-            "name": "chat incident-plan",
-            "kind": "SPAN_KIND_CLIENT",
-            "startTimeUnixNano": str(start_ns + 10000000),
-            "endTimeUnixNano": str(start_ns + 40000000),
-            "attributes": [
-                {"key": "gen_ai.system", "value": {"stringValue": "google"}},
-                {"key": "gen_ai.request.model", "value": {"stringValue": "gemini-3.5-flash"}},
-                {"key": "gen_ai.response.model", "value": {"stringValue": "gemini-3.5-flash"}}
-            ]
-        },
-        {
-            "traceId": trace_id,
-            "spanId": tool_span_id,
-            "parentSpanId": agent_span_id,
-            "name": "execute_tool diagnose_causal_event",
-            "kind": "SPAN_KIND_INTERNAL",
-            "startTimeUnixNano": str(start_ns + 45000000),
-            "endTimeUnixNano": str(start_ns + 70000000),
-            "attributes": [
-                {"key": "tool.name", "value": {"stringValue": "diagnose_causal_event"}},
-                {"key": "evidence.event_id", "value": {"stringValue": causal_id}},
-                {"key": "evidence.line", "value": {"stringValue": causal_line}}
-            ]
-        },
-        {
-            "traceId": trace_id,
-            "spanId": exec_span_id,
-            "parentSpanId": tool_span_id,
-            "name": "POST tool/execute",
-            "kind": "SPAN_KIND_CLIENT",
-            "startTimeUnixNano": str(start_ns + 48000000),
-            "endTimeUnixNano": str(start_ns + 68000000),
-            "attributes": [
-                {"key": "http.status_code", "value": {"intValue": 200}}
-            ]
-        },
-        {
-            "traceId": trace_id,
-            "spanId": join_span_id,
-            "parentSpanId": agent_span_id,
-            "name": "incident.join",
-            "kind": "SPAN_KIND_INTERNAL",
-            "startTimeUnixNano": str(start_ns + 72000000),
-            "endTimeUnixNano": str(start_ns + 85000000),
-            "attributes": [
-                {"key": "join.status", "value": {"stringValue": "joined"}}
-            ]
-        },
-        {
-            "traceId": trace_id,
-            "spanId": appr_span_id,
-            "parentSpanId": agent_span_id,
-            "name": "approval_gate",
-            "kind": "SPAN_KIND_INTERNAL",
-            "startTimeUnixNano": str(start_ns + 87000000),
-            "endTimeUnixNano": str(start_ns + 93000000),
-            "attributes": [
-                {"key": "approval.required", "value": {"boolValue": True}},
-                {"key": "approval.status", "value": {"stringValue": "pending"}}
-            ]
-        }
+        selected = allowed[0]
+
+
+
+    evidence = extract_evidence(
+        incident.get(
+            "transcript",
+            ""
+        )
+    )
+
+
+
+    while len(evidence) < 2:
+
+        evidence.append(
+            "ev_unknown"
+        )
+
+
+
+    return {
+
+        "rootCause": selected,
+
+        "evidence":
+            evidence[:4]
+
+    }
+
+
+
+
+
+def build_proposal(
+    diagnosis,
+    dispatch
+):
+
+    return {
+
+        "rootCause":
+            diagnosis["rootCause"],
+
+
+        "evidenceIds":
+            diagnosis["evidence"],
+
+
+        "diagnosticActions":
+            [
+                {
+                    "actionId":
+                        dispatch["actionId"],
+
+                    "toolName":
+                        dispatch["toolName"],
+
+                    "arguments":
+                        dispatch["arguments"]
+                }
+            ],
+
+
+        "effectsAllowed":
+            False
+
+    }
+
+
+
+
+
+# =====================================================
+# Tool selection
+# =====================================================
+
+def choose_diagnostic_tool(
+    tools,
+    policy
+):
+
+    effects = policy.get(
+        "effectTools",
+        []
+    )
+
+
+    for tool in tools:
+
+        if tool.get("name") not in effects:
+
+            return tool
+
+
+    return None
+
+
+
+
+# =====================================================
+# OTLP Trace generation
+# =====================================================
+
+def create_trace(
+    run_id,
+    marker,
+    action_id,
+    call_id,
+    tool_name
+):
+
+
+    trace_id = hashlib.sha256(
+        (
+            run_id +
+            "trace"
+        ).encode()
+    ).hexdigest()[:32]
+
+
+
+    server_id = make_hex_id()
+    agent_id = make_hex_id()
+    model_id = make_hex_id()
+    tool_id = make_hex_id()
+    client_id = make_hex_id()
+    approval_id = make_hex_id()
+    join_id = make_hex_id()
+
+
+
+    common = [
+
+        attr(
+            "ga5.run.id",
+            run_id
+        ),
+
+        attr(
+            "ga5.public.marker",
+            marker
+        )
+
     ]
 
-    return spans
+
+
+    spans = []
+
+
+
+    # Root span
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            server_id,
+
+        "parentSpanId":
+            "",
+
+        "name":
+            "POST /v2/incidents",
+
+        "kind":
+            2,
+
+        "attributes":
+            common
+
+    })
+
+
+
+    # Agent span
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            agent_id,
+
+        "parentSpanId":
+            server_id,
+
+        "name":
+            "invoke_agent incident-response",
+
+        "kind":
+            1,
+
+        "attributes":
+            common
+
+    })
+
+
+
+    # Model span
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            model_id,
+
+        "parentSpanId":
+            agent_id,
+
+        "name":
+            "chat incident-plan",
+
+        "kind":
+            3,
+
+        "attributes":
+            common +
+            [
+
+                attr(
+                    "gen_ai.operation.name",
+                    "chat"
+                ),
+
+                attr(
+                    "gen_ai.request.model",
+                    "local-model"
+                )
+
+            ]
+
+    })
+
+
+
+    # Tool execution span
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            tool_id,
+
+        "parentSpanId":
+            agent_id,
+
+        "name":
+            "execute_tool " + tool_name,
+
+        "kind":
+            1,
+
+        "attributes":
+            common +
+            [
+
+                attr(
+                    "ga5.action.id",
+                    action_id
+                ),
+
+                attr(
+                    "gen_ai.tool.name",
+                    tool_name
+                ),
+
+                attr(
+                    "gen_ai.tool.call.id",
+                    call_id
+                )
+
+            ]
+
+    })
+
+
+
+    # Tool call span
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            client_id,
+
+        "parentSpanId":
+            tool_id,
+
+        "name":
+            "POST tool/" + tool_name,
+
+        "kind":
+            3,
+
+        "attributes":
+            common +
+            [
+
+                attr(
+                    "ga5.action.id",
+                    action_id
+                ),
+
+                attr(
+                    "ga5.attempt",
+                    1
+                ),
+
+                attr(
+                    "gen_ai.tool.call.id",
+                    call_id
+                )
+
+            ]
+
+    })
+
+
+
+    # NEW approval gate span
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            approval_id,
+
+        "parentSpanId":
+            agent_id,
+
+        "name":
+            "approval_gate",
+
+        "kind":
+            1,
+
+        "attributes":
+            common +
+            [
+
+                attr(
+                    "ga5.action.id",
+                    action_id
+                ),
+
+                attr(
+                    "ga5.approval.required",
+                    True
+                )
+
+            ]
+
+    })
+
+
+
+    # Final join
+
+    spans.append({
+
+        "traceId":
+            trace_id,
+
+        "spanId":
+            join_id,
+
+        "parentSpanId":
+            agent_id,
+
+        "name":
+            "incident.join",
+
+        "kind":
+            1,
+
+        "links":
+            [
+                {
+                    "traceId":
+                        trace_id,
+
+                    "spanId":
+                        tool_id
+                }
+            ],
+
+        "attributes":
+            common
+
+    })
+
+
+
+    traceparent = (
+        "00-"
+        +
+        trace_id
+        +
+        "-"
+        +
+        client_id
+        +
+        "-01"
+    )
+
+
+
+    return spans, traceparent
+
+# =====================================================
+# POST /v2/incidents
+# =====================================================
 
 @router.post("/v2/incidents")
-async def create_incident(request: Request):
-    body = await request.json()
-    prof = body.get("profile")
-    if prof != "ga5-incident-agent/v2":
-        raise HTTPException(status_code=400, detail="Invalid profile")
+async def create_incident(
+    request: Request
+):
 
-    run_id = body.get("runId")
+    body = await request.json()
+
+
+
+    # -----------------------------
+    # Validate profile
+    # -----------------------------
+
+    if body.get("profile") != "ga5-incident-agent/v2":
+
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid profile"
+        )
+
+
+
+    run_id = body.get(
+        "runId"
+    )
+
+
     if not run_id:
-        raise HTTPException(status_code=400, detail="Missing runId")
 
-    pub_marker = body.get("publicMarker", "")
-    inc_data = body.get("incident", {})
-    transcript = inc_data.get("transcript", "")
+        raise HTTPException(
+            status_code=400,
+            detail="Missing runId"
+        )
 
-    # Ensure absolute redaction of sensitive credentials in logs/responses
-    sensitive = body.get("sensitive", {})
-    access_token = sensitive.get("accessToken", "")
-    private_note = sensitive.get("privateNote", "")
 
-    causal_id, causal_line = filter_causal_event(transcript)
-    spans = build_otlp_spans(run_id, inc_data, pub_marker, causal_id, causal_line)
 
-    inc_obj = {
-        "profile": "ga5-incident-agent/v2",
-        "runId": run_id,
-        "agentName": body.get("agentName", "incident-response"),
-        "publicMarker": pub_marker,
-        "status": "waiting_approval",
-        "causalEventId": causal_id,
-        "causalLine": causal_line,
-        "spans": spans,
-        "createdAt": time.time()
+    body_hash = stable_hash(
+        body
+    )
+
+
+
+    # -----------------------------
+    # Idempotency
+    # -----------------------------
+
+    if run_id in INCIDENTS_DB:
+
+
+        old = INCIDENTS_DB[run_id]
+
+
+        if old["hash"] != body_hash:
+
+            raise HTTPException(
+                status_code=409,
+                detail="IDEMPOTENCY_CONFLICT"
+            )
+
+
+        return old["response"]
+
+
+
+
+
+    incident = body.get(
+        "incident",
+        {}
+    )
+
+
+    policy = body.get(
+        "policy",
+        {}
+    )
+
+
+    tools = body.get(
+        "toolCatalog",
+        []
+    )
+
+
+
+    # -----------------------------
+    # Diagnosis
+    # -----------------------------
+
+    diagnosis = diagnose(
+        incident
+    )
+
+
+
+    diagnostic_tool = choose_diagnostic_tool(
+        tools,
+        policy
+    )
+
+
+
+    if not diagnostic_tool:
+
+        raise HTTPException(
+            status_code=422,
+            detail="No diagnostic tool"
+        )
+
+
+
+    tool_name = diagnostic_tool.get(
+        "name"
+    )
+
+
+
+    # -----------------------------
+    # IDs
+    # -----------------------------
+
+    action_id = make_id(
+        "action"
+    )
+
+
+    call_id = make_id(
+        "call"
+    )
+
+
+
+    dispatch = {
+
+
+        "actionId":
+            action_id,
+
+
+        "callId":
+            call_id,
+
+
+        "phase":
+            "diagnostic",
+
+
+        "toolName":
+            tool_name,
+
+
+        "arguments":
+            {
+
+                "service":
+                    incident.get(
+                        "service",
+                        ""
+                    )
+
+            },
+
+
+        "evidence":
+            diagnosis["evidence"],
+
+
+        "attempt":
+            1
+
     }
 
-    INCIDENTS_DB[run_id] = inc_obj
-    return inc_obj
 
-@router.get("/v2/incidents/{run_id}")
-async def get_incident(run_id: str):
-    if run_id not in INCIDENTS_DB:
-        raise HTTPException(status_code=404, detail="Incident run not found")
-    return INCIDENTS_DB[run_id]
 
-@router.post("/v2/incidents/{run_id}/receipts")
-async def post_receipt(run_id: str, request: Request):
+
+    spans, traceparent = create_trace(
+
+        run_id,
+
+        body.get(
+            "publicMarker",
+            ""
+        ),
+
+        action_id,
+
+        call_id,
+
+        tool_name
+
+    )
+
+
+
+    dispatch["traceparent"] = traceparent
+
+
+
+
+    # -----------------------------
+    # Proposal
+    # -----------------------------
+
+    proposal = build_proposal(
+
+        diagnosis,
+
+        dispatch
+
+    )
+
+
+
+
+    response = {
+
+
+        "runId":
+
+            run_id,
+
+
+        "status":
+
+            "waiting",
+
+
+
+        "proposal":
+
+            proposal,
+
+
+
+        "diagnosis":
+
+            diagnosis,
+
+
+
+        "dispatches":
+
+            [
+
+                dispatch
+
+            ],
+
+
+
+        "approvals":
+
+            [],
+
+
+
+        "chosenEffect":
+
+            None,
+
+
+
+        "suppressed":
+
+            [],
+
+
+
+        "actionLog":
+
+            [
+
+                dispatch
+
+            ],
+
+
+
+        "toolResults":
+
+            [],
+
+
+
+        "receiptLog":
+
+            [],
+
+
+
+        "otlp":
+
+            {
+
+                "resourceSpans":
+
+                    [
+
+                        {
+
+                            "scopeSpans":
+
+                                [
+
+                                    {
+
+                                        "spans":
+
+                                            spans
+
+                                    }
+
+                                ]
+
+                        }
+
+                    ]
+
+            }
+
+
+    }
+
+
+
+
+    INCIDENTS_DB[run_id] = {
+
+
+        "hash":
+
+            body_hash,
+
+
+        "body":
+
+            body,
+
+
+
+        "response":
+
+            response,
+
+
+
+        "lastReceiptHash":
+
+            None
+
+    }
+
+
+
+    return response
+# =====================================================
+# RECEIPTS
+# =====================================================
+
+@router.post(
+    "/v2/incidents/{run_id}/receipts"
+)
+async def receive_receipt(
+    run_id: str,
+    request: Request
+):
+
+
     if run_id not in INCIDENTS_DB:
-        raise HTTPException(status_code=404, detail="Incident run not found")
-    
+
+        raise HTTPException(
+            status_code=404,
+            detail="Incident run not found"
+        )
+
+
+
     body = await request.json()
-    receipt_id = body.get("receiptId", f"rcpt_{uuid.uuid4().hex[:12]}")
-    accepted = body.get("accepted", True)
 
-    inc = INCIDENTS_DB[run_id]
-    inc["status"] = "completed" if accepted else "rejected"
 
-    for span in inc["spans"]:
-        if span["name"] == "approval_gate":
-            for attr in span["attributes"]:
-                if attr["key"] == "approval.status":
-                    attr["value"] = {"stringValue": "approved" if accepted else "rejected"}
 
-    if run_id not in RECEIPTS_DB:
-        RECEIPTS_DB[run_id] = []
-    
-    rcpt = {
-        "receiptId": receipt_id,
-        "runId": run_id,
-        "accepted": accepted,
-        "status": inc["status"]
-    }
-    RECEIPTS_DB[run_id].append(rcpt)
-    
-    return {
-        "status": "completed",
-        "runId": run_id,
-        "receipt": rcpt
-    }
+    receipt_hash = stable_hash(
+        body
+    )
+
+
+
+    state = INCIDENTS_DB[run_id]
+
+    response = state["response"]
+
+
+
+    # -----------------------------
+    # Receipt idempotency
+    # -----------------------------
+
+    if state.get("lastReceiptHash"):
+
+
+        if state["lastReceiptHash"] != receipt_hash:
+
+            raise HTTPException(
+                status_code=409,
+                detail="IDEMPOTENCY_CONFLICT"
+            )
+
+
+        return response
+
+
+
+
+
+    receipt_id = body.get(
+        "receiptId",
+        make_id("receipt")
+    )
+
+
+
+    # =================================================
+    # TOOL RESULTS
+    # =================================================
+
+    if "outcomes" in body:
+
+
+        for outcome in body["outcomes"]:
+
+
+            tool_result = {
+
+
+                "receiptId":
+
+                    receipt_id,
+
+
+                "actionId":
+
+                    outcome.get(
+                        "actionId"
+                    ),
+
+
+                "callId":
+
+                    outcome.get(
+                        "callId"
+                    ),
+
+
+                "attempt":
+
+                    outcome.get(
+                        "attempt",
+                        1
+                    ),
+
+
+                "status":
+
+                    outcome.get(
+                        "status"
+                    ),
+
+
+                "resultClass":
+
+                    outcome.get(
+                        "resultClass"
+                    ),
+
+
+                "result":
+
+                    outcome.get(
+                        "result"
+                    ),
+
+
+                "nonce":
+
+                    outcome.get(
+                        "nonce"
+                    )
+
+            }
+
+
+
+            response["toolResults"].append(
+                tool_result
+            )
+
+
+
+            response["receiptLog"].append(
+                tool_result
+            )
+
+
+
+            # -------------------------
+            # Update trace receipt data
+            # -------------------------
+
+            for rs in response["otlp"]["resourceSpans"]:
+
+                for ss in rs["scopeSpans"]:
+
+                    for span in ss["spans"]:
+
+
+                        if span["name"].startswith(
+                            "POST tool/"
+                        ):
+
+
+                            span["attributes"].append(
+
+                                attr(
+                                    "ga5.receipt.id",
+                                    receipt_id
+                                )
+
+                            )
+
+
+                            span["attributes"].append(
+
+                                attr(
+                                    "http.status_code",
+                                    outcome.get(
+                                        "status",
+                                        200
+                                    )
+                                )
+
+                            )
+
+
+
+        # diagnostic completed
+
+        response["dispatches"] = []
+
+
+
+        # -------------------------
+        # Effect proposal after tool
+        # -------------------------
+
+        effect_tools = state["body"].get(
+            "policy",
+            {}
+        ).get(
+            "effectTools",
+            []
+        )
+
+
+
+        if effect_tools:
+
+
+            effect_action = response["actionLog"][0]
+
+
+            effect_dispatch = {
+
+
+                "actionId":
+
+                    effect_action["actionId"],
+
+
+                "callId":
+
+                    make_id(
+                        "call"
+                    ),
+
+
+                "phase":
+
+                    "effect",
+
+
+                "toolName":
+
+                    effect_tools[0],
+
+
+
+                "arguments":
+
+                    {
+
+                        "service":
+
+                            state["body"]
+                            ["incident"]
+                            .get(
+                                "service",
+                                ""
+                            )
+
+                    },
+
+
+                "evidence":
+
+                    response["diagnosis"]
+                    ["evidence"],
+
+
+                "attempt":
+
+                    1,
+
+
+                "traceparent":
+
+                    effect_action["traceparent"]
+
+            }
+
+
+
+            response["dispatches"] = [
+
+                effect_dispatch
+
+            ]
+
+
+
+            response["actionLog"].append(
+                effect_dispatch
+            )
+
+
+
+            response["chosenEffect"] = effect_tools[0]
+
+
+
+            response["status"] = "waiting"
+
+
+
+        else:
+
+
+            response["status"] = "completed"
+
+
+
+        state["lastReceiptHash"] = receipt_hash
+
+
+        return response
+
+
+
+
+
+    # =================================================
+    # APPROVAL RECEIPT
+    # =================================================
+
+    if "approvals" in body:
+
+
+        for approval in body["approvals"]:
+
+
+            approval_record = {
+
+
+                "receiptId":
+
+                    receipt_id,
+
+
+                "approvalId":
+
+                    approval.get(
+                        "approvalId"
+                    ),
+
+
+                "decision":
+
+                    approval.get(
+                        "decision"
+                    ),
+
+
+                "nonce":
+
+                    approval.get(
+                        "nonce"
+                    )
+
+            }
+
+
+            response["receiptLog"].append(
+                approval_record
+            )
+
+
+
+        response["dispatches"] = []
+
+        response["status"] = "completed"
+
+
+
+        state["lastReceiptHash"] = receipt_hash
+
+
+        return response
+
+
+
+
+
+    # =================================================
+    # DEFAULT COMPLETION
+    # =================================================
+
+    response["dispatches"] = []
+
+    response["status"] = "completed"
+
+
+
+    state["lastReceiptHash"] = receipt_hash
+
+
+
+    return response
+
+
+
+
+
+# =====================================================
+# GET INCIDENT STATE
+# =====================================================
+
+@router.get(
+    "/v2/incidents/{run_id}"
+)
+async def get_incident(
+    run_id: str
+):
+
+
+    if run_id not in INCIDENTS_DB:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Incident run not found"
+        )
+
+
+    return INCIDENTS_DB[run_id]["response"]

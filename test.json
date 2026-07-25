@@ -1,0 +1,31 @@
+{
+  "profile": "ga5-incident-agent/v2",
+  "runId": "test2001",
+  "agentName": "incident-response",
+  "publicMarker": "test",
+  "incident": {
+    "incidentId": "i1",
+    "title": "test",
+    "service": "checkout",
+    "severity": "SEV-1",
+    "transcript": "[ev_123] checkout service has high error rate",
+    "allowedRootCauses": [
+      "database failure"
+    ]
+  },
+  "toolCatalog": [
+    {
+      "name": "query_metrics",
+      "description": "check metrics",
+      "inputSchema": {
+        "properties": {
+          "service": {}
+        }
+      }
+    }
+  ],
+  "policy": {
+    "maximumDiagnostics": 3,
+    "effectTools": []
+  }
+}
